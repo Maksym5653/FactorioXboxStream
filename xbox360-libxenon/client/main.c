@@ -3,7 +3,7 @@
  * Runs on Xbox 360 Freeboot via XeLL (no proprietary XDK needed!)
  * Receives MJPEG video over TCP:36000 and sends gamepad input over UDP:36001.
  *
- * Build in Linux / WSL with libxenon toolchain (xenon-gcc).
+ * Build in Linux / Docker (free60/libxenon:latest).
  * Config file on USB/HDD root: uda:/fx36.ini or sda:/fx36.ini
  */
 
@@ -13,15 +13,14 @@
 #include <stdint.h>
 
 #include <xenos/xenos.h>
-#include <xenos/xe.h>
-#include <xenos/edram.h>
 #include <console/console.h>
 #include <usb/usbmain.h>
 #include <input/input.h>
 #include <network/network.h>
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
-#include <ppc/timebase.h>
+#include <ppc/cache.h>
+#include <time/time.h>
 #include <xenon_smc/xenon_smc.h>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -34,6 +33,21 @@
 static char   g_phoneIp[64] = "192.168.1.100";
 static fx_u16 g_videoPort   = FX36_VIDEO_PORT;
 static fx_u16 g_inputPort   = FX36_INPUT_PORT;
+
+struct ati_fb_info {
+    uint32_t unknown1[4];
+    uint32_t base;
+    uint32_t unknown2[8];
+    uint32_t width;
+    uint32_t height;
+} __attribute__((__packed__));
+
+static inline void fb_pset_tiled(uint32_t *fb, int stride, int x, int y, uint32_t bgra) {
+    uint32_t idx = (((y >> 5) * 32 * stride + ((x >> 5) << 10)
+        + (x & 3) + ((y & 1) << 2) + (((x & 31) >> 2) << 3) + (((y & 31) >> 1) << 6))
+        ^ ((y & 8) << 2));
+    fb[idx] = bgra;
+}
 
 static void trim_line(char *s) {
     size_t len = strlen(s);
@@ -111,12 +125,13 @@ int main(void) {
 
     load_config();
 
-    struct XenosDevice _xe;
-    struct XenosDevice *xe = &_xe;
-    Xe_Init(xe);
-    struct XenosSurface *fb = Xe_GetFramebufferSurface(xe);
-    int fbW = fb->width;
-    int fbH = fb->height;
+    struct ati_fb_info *ai = (struct ati_fb_info *)0xec806100ULL;
+    uint32_t *fb = (uint32_t *)(uintptr_t)(ai->base | 0x80000000U);
+    int fbW = (int)ai->width;
+    int fbH = (int)ai->height;
+    int fbStride = ((fbW + 31) >> 5) << 5;
+    int fbHPad   = ((fbH + 31) >> 5) << 5;
+    int fbBytes  = fbStride * fbHPad * 4;
 
     unsigned char *jpegBuf = (unsigned char *)malloc(FX36_MAX_FRAME_BYTES);
     if (!jpegBuf) {
@@ -207,22 +222,18 @@ int main(void) {
             int w = 0, h = 0, comp = 0;
             unsigned char *rgba = stbi_load_from_memory(jpegBuf, (int)size, &w, &h, &comp, 4);
             if (rgba) {
-                uint32_t *dst = (uint32_t *)Xe_Surface_LockRect(xe, fb, 0, 0, 0, 0, XE_LOCK_WRITE);
-                if (dst) {
-                    int pitch = fb->wpitch / 4;
-                    for (int y = 0; y < fbH; y++) {
-                        int sy = (y * h) / fbH;
-                        const unsigned char *srcRow = rgba + (sy * w * 4);
-                        uint32_t *dstRow = dst + (y * pitch);
-                        for (int x = 0; x < fbW; x++) {
-                            int sx = (x * w) / fbW;
-                            const unsigned char *p = srcRow + (sx * 4);
-                            /* Xenos framebuffer: ARGB8888 (Big-Endian: A,R,G,B) */
-                            dstRow[x] = (0xFFU << 24) | ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
-                        }
+                for (int y = 0; y < fbH; y++) {
+                    int sy = (y * h) / fbH;
+                    const unsigned char *srcRow = rgba + (sy * w * 4);
+                    for (int x = 0; x < fbW; x++) {
+                        int sx = (x * w) / fbW;
+                        const unsigned char *p = srcRow + (sx * 4);
+                        /* Xenos tiled framebuffer format: BGRA (b<<24 | g<<16 | r<<8) */
+                        uint32_t bgra = ((uint32_t)p[2] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[0] << 8);
+                        fb_pset_tiled(fb, fbStride, x, y, bgra);
                     }
-                    Xe_Surface_Unlock(xe, fb);
                 }
+                memdcbst(fb, fbBytes);
                 stbi_image_free(rgba);
             }
         }
