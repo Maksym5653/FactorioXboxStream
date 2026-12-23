@@ -1,0 +1,59 @@
+name: Build Xbox 360 Aurora Client (xsdk -> default.xex)
+
+on:
+  push:
+    paths:
+      - 'xbox360-xsdk/**'
+      - 'protocol/**'
+      - '.github/workflows/build-xbox360-xsdk.yml'
+  workflow_dispatch:
+
+jobs:
+  build-default-xex:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex texinfo \
+            libgmp-dev libmpfr-dev libmpc-dev curl xz-utils patch \
+            python3 cmake ninja-build git
+
+      - name: Clone xenosworks/xsdk
+        run: |
+          git clone --depth 1 https://github.com/xenosworks/xsdk.git xsdk
+
+      - name: Cache powerpc-xsdk-elf GCC 15 toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/xsdk-gcc
+          key: xsdk-gcc-v1-${{ hashFiles('xsdk/tools/toolchain/**') }}
+
+      - name: Build powerpc-xsdk-elf toolchain (first run only, cached after)
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          bash xsdk/tools/toolchain/build.sh
+          rm -rf ~/xsdk-gcc-work
+
+      - name: Build libxsdk.a
+        run: |
+          make -C xsdk -j"$(nproc)" build/libxsdk.a
+
+      - name: Build default.xex
+        run: |
+          cmake -S xbox360-xsdk -B build-xsdk -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/xsdk/cmake/xsdk.cmake"
+          cmake --build build-xsdk -j"$(nproc)"
+          ls -lh build-xsdk/default.xex
+
+      - name: Upload default.xex artifact for Aurora
+        uses: actions/upload-artifact@v4
+        with:
+          name: factorio-xbox360-aurora-xex
+          path: |
+            build-xsdk/default.xex
+            xbox360/fx36.ini
