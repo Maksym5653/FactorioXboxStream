@@ -1,0 +1,9 @@
+android-sdk/
+gradle-cache/
+tmp/
+android/pocket-foundry/
+xbox360-libxenon/libxenon/
+*.o
+*.elf
+*.xex
+*.exe

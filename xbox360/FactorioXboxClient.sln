@@ -1,0 +1,16 @@
+Microsoft Visual Studio Solution File, Format Version 11.00
+# Visual Studio 2010
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "FactorioXboxClient", "FactorioXboxClient.vcxproj", "{B7F1E2A4-3600-4F36-9A12-FA0103600001}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Xbox 360 = Debug|Xbox 360
+		Release|Xbox 360 = Release|Xbox 360
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B7F1E2A4-3600-4F36-9A12-FA0103600001}.Debug|Xbox 360.ActiveCfg = Debug|Xbox 360
+		{B7F1E2A4-3600-4F36-9A12-FA0103600001}.Debug|Xbox 360.Build.0 = Debug|Xbox 360
+		{B7F1E2A4-3600-4F36-9A12-FA0103600001}.Release|Xbox 360.ActiveCfg = Release|Xbox 360
+		{B7F1E2A4-3600-4F36-9A12-FA0103600001}.Release|Xbox 360.Build.0 = Release|Xbox 360
+	EndGlobalSection
+EndGlobal

@@ -1,0 +1,30 @@
+name: Build Xbox 360 Client (libxenon / XeLL)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-xenon-elf:
+    runs-on: ubuntu-latest
+    container:
+      image: free60/libxenon:latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build xenon.elf
+        working-directory: xbox360-libxenon/client
+        run: |
+          export DEVKITXENON=/usr/local/xenon
+          export PATH="$DEVKITXENON/bin:$DEVKITXENON/usr/bin:$PATH"
+          make clean || true
+          make
+
+      - name: Upload xenon.elf artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: factorio-xbox360-xell
+          path: |
+            xbox360-libxenon/client/xenon.elf
+            xbox360/fx36.ini
