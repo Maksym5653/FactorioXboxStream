@@ -55,12 +55,14 @@ jobs:
           cmake -S xbox360-xsdk -B build-xsdk -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/xsdk/cmake/xsdk.cmake"
           cmake --build build-xsdk -j"$(nproc)"
-          ls -lh build-xsdk/default.xex
+          mkdir -p dist
+          cp build-xsdk/default.xex xbox360/fx36.ini dist/
+          ls -lh dist/
 
       - name: Upload default.xex artifact for Aurora
         uses: actions/upload-artifact@v4
         with:
           name: factorio-xbox360-aurora-xex
           path: |
-            build-xsdk/default.xex
-            xbox360/fx36.ini
+            dist/default.xex
+            dist/fx36.ini

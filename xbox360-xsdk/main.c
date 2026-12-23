@@ -309,6 +309,7 @@ int main(void)
 				pthread_mutex_unlock(&g_frameLock);
 			}
 		} else {
+			xsdk_gpu_set_target(width, height);
 			if (textReady)
 				xsdk_text_draw(80, 220, 2, 0xFFFFB84D, statusLine);
 			xsdk_gpu_resolve(address, width, height, 0xFF1A1410);
