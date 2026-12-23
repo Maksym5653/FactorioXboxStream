@@ -429,17 +429,23 @@ int main(void)
 
 				char info[384];
 				snprintf(info, sizeof info,
-					"Xbox 360 IP : %s\n"
-					"Phone IP    : %s:%u\n"
-					"Status      : Connecting to Pocket Foundry%s",
+					"Display  : %ux%u\n"
+					"Xbox IP  : %s\n"
+					"Phone IP : %s:%u\n"
+					"Status   : Connecting%s",
+					(unsigned)width, (unsigned)height,
 					xboxIpStr, curIp, (unsigned)g_videoPort, d);
 
-				xsdk_text_draw(80, 90, 3, 0xFFFF9922, "FACTORIO XBOX 360 STREAM");
-				xsdk_text_draw(80, 175, 2, 0xFFCCCCCC, "--------------------------------------------------");
-				xsdk_text_draw(80, 230, 2, 0xFFFFFFFF, info);
-				xsdk_text_draw(80, 410, 2, 0xFF66EE88, "[X]  Change Phone IP (On-Screen Keyboard)");
-				xsdk_text_draw(80, 465, 2, 0xFFAAAAAA, "[LB + RB + BACK + START]  Exit to Aurora");
-				xsdk_text_draw(80, 560, 2, 0xFF888888, "Launch Factorio in Pocket Foundry on your phone.");
+				uint32_t sc = (width >= 1100) ? 2 : 1;
+				uint32_t titleSc = (width >= 1100) ? 3 : 2;
+				int32_t mx = (int32_t)(width / 12);
+				int32_t lh = (int32_t)(XSDK_TEXT_CELL_HEIGHT * sc);
+
+				xsdk_text_draw(mx, (int32_t)(height * 10 / 100), titleSc, 0xFFFF9922, "FACTORIO XBOX 360");
+				xsdk_text_draw(mx, (int32_t)(height * 24 / 100), sc, 0xFFFFFFFF, info);
+				xsdk_text_draw(mx, (int32_t)(height * 24 / 100) + lh * 5, sc, 0xFF66EE88, "[X] Change Phone IP");
+				xsdk_text_draw(mx, (int32_t)(height * 24 / 100) + lh * 7, sc, 0xFFCCCCCC, "[LB+RB+BACK+START] Exit");
+				xsdk_text_draw(mx, (int32_t)(height * 24 / 100) + lh * 9, sc, 0xFF888888, "Open Factorio on phone");
 			}
 			xsdk_gpu_resolve(address, width, height, 0xFF161310);
 		}
