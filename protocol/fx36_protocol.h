@@ -24,11 +24,13 @@ typedef uint32_t           fx_u32;
 #define FX36_VIDEO_PORT    36000   /* TCP: Phone (server) -> Xbox 360 (client) */
 #define FX36_INPUT_PORT    36001   /* UDP: Xbox 360 <-> Phone (gamepad + rumble) */
 
-#define FX36_MAGIC_VIDEO   0x46583336U /* "FX36" */
+#define FX36_MAGIC_VIDEO   0x46583336U /* "FX36" (single JPEG) */
+#define FX36_MAGIC_VIDEO3  0x46583337U /* "FX37" (3 parallel JPEG strips for 3-core Xbox 360 decode) */
 #define FX36_MAGIC_INPUT   0x494E3336U /* "IN36" */
 #define FX36_MAGIC_RUMBLE  0x524D3336U /* "RM36" */
 #define FX36_MAGIC_AUDIO   0x41553336U /* "AU36" */
 
+#define FX36_VIDEO_STRIPS  3
 #define FX36_AUDIO_SAMPLES 256         /* 256 stereo 48kHz int16 samples per UDP packet (1024 bytes PCM) */
 
 #define FX36_MAX_FRAME_BYTES (2 * 1024 * 1024) /* 2 MB safety limit per JPEG frame */
@@ -51,13 +53,21 @@ typedef uint32_t           fx_u32;
 
 #pragma pack(push, 1)
 
-/* 12-byte header preceding every baseline JPEG frame over TCP */
+/* 12-byte header preceding every single-JPEG frame over TCP */
 typedef struct FX36_VideoHeader {
     fx_u32 magic;        /* FX36_MAGIC_VIDEO */
     fx_u16 width;        /* Frame width in pixels */
     fx_u16 height;       /* Frame height in pixels */
     fx_u32 payloadSize;  /* Byte length of JPEG payload */
 } FX36_VideoHeader;
+
+/* 20-byte header preceding a 3-strip parallel JPEG frame over TCP ("FX37") */
+typedef struct FX36_StripVideoHeader {
+    fx_u32 magic;        /* FX36_MAGIC_VIDEO3 */
+    fx_u16 width;        /* Full frame width (e.g. 1280) */
+    fx_u16 height;       /* Full frame height (e.g. 720) */
+    fx_u32 stripSize[FX36_VIDEO_STRIPS]; /* Byte length of each 1280x240 JPEG strip */
+} FX36_StripVideoHeader;
 
 /* 24-byte gamepad state packet sent over UDP at ~60 Hz */
 typedef struct FX36_InputPacket {

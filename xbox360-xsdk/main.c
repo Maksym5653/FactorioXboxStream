@@ -1,10 +1,13 @@
 /*
- * FactorioXboxClient (xenosworks/xsdk -> native Aurora default.xex)
- * Optimized v2:
- *   - Zero-memcpy double-buffered video (HW Thread 2) with LUT scaling & -O3
- *   - 48 kHz Stereo Audio over UDP via xsdk_audio_* (HW Thread 4)
- *   - 60 Hz Xbox 360 Gamepad + Rumble over UDP (HW Thread 0)
- *   - Built-in D-Pad IP editor (works cleanly on 480p / 720p / 1080i / 1080p)
+ * FactorioXboxClient v3 (xenosworks/xsdk -> native Aurora default.xex)
+ * Full 720p (1280x720) with 3-Core Parallel JPEG Strip Decoding!
+ *
+ * Thread placement across Xbox 360's 3 physical PowerPC cores (6 HW threads):
+ *   HW 0 (Core 0): Main loop — 60 Hz XInput + UDP + GPU present
+ *   HW 1 (Core 0): TCP receiver + Strip 0 JPEG decode
+ *   HW 2 (Core 1): Strip 1 JPEG decode worker (dedicated core)
+ *   HW 5 (Core 2): Strip 2 JPEG decode worker (dedicated core)
+ *   HW 4 (Core 2): 48 kHz Stereo Audio (xsdk_audio_*)
  */
 
 #include <arpa/inet.h>
@@ -38,7 +41,7 @@
 
 #include "../protocol/fx36_protocol.h"
 
-/* Max XAM socket buffers (63 KB) for smooth Wi-Fi/LAN video + audio */
+/* Max XAM socket buffers (63 KB) for smooth 720p Wi-Fi/LAN video + audio */
 const XsdkNetworkLimits xsdk_network_limits = {
 	.stream_sockets   = 8,
 	.datagram_sockets = 4,
@@ -50,8 +53,9 @@ enum {
 	BUFFERS          = 2,
 	SWAP_INTERVAL    = 1,
 	BEGIN_TIMEOUT_MS = 5000,
-	AUDIO_RING_SLOTS = 32, /* power of 2 */
+	AUDIO_RING_SLOTS = 32,
 	AUDIO_RING_MASK  = AUDIO_RING_SLOTS - 1,
+	MAX_STRIP_BYTES  = 512 * 1024,
 };
 
 /* ---- Config ---- */
@@ -71,8 +75,18 @@ static volatile bool   g_running   = true;
 static uint32_t        g_dispW     = 1280;
 static uint32_t        g_dispH     = 720;
 
-/* ---- Lock-Free-ish Audio Ring Buffer (256 stereo int16 samples per slot) ---- */
-static int16_t          g_audioRing[AUDIO_RING_SLOTS][FX36_AUDIO_SAMPLES * 2];
+/* ---- 3-Core Parallel Strip Decode Job State ---- */
+static pthread_mutex_t g_stripLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_stripStartCond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_stripDoneCond  = PTHREAD_COND_INITIALIZER;
+static unsigned char  *g_stripJpeg[FX36_VIDEO_STRIPS] = { NULL, NULL, NULL };
+static uint32_t        g_stripLen[FX36_VIDEO_STRIPS]  = { 0, 0, 0 };
+static uint32_t       *g_jobTargetBuf = NULL;
+static uint32_t        g_jobGen       = 0;
+static int             g_workersDone  = 0;
+
+/* ---- Audio Ring Buffer (256 stereo int16 samples per slot) ---- */
+static int16_t           g_audioRing[AUDIO_RING_SLOTS][FX36_AUDIO_SAMPLES * 2];
 static volatile uint32_t g_audioWrite = 0;
 static volatile uint32_t g_audioRead  = 0;
 
@@ -132,14 +146,94 @@ static void save_config(const char *ip)
 	fclose(f);
 }
 
+/* ---- Decode one horizontal strip directly into target display rows ---- */
+static void decode_strip_into(int stripIdx, const unsigned char *jpeg, uint32_t len, uint32_t *dstBuf)
+{
+	if (!jpeg || len == 0 || !dstBuf)
+		return;
+
+	int w = 0, h = 0, comp = 0;
+	unsigned char *rgb = stbi_load_from_memory(jpeg, (int)len, &w, &h, &comp, 3);
+	if (!rgb || w <= 0 || h <= 0) {
+		if (rgb) stbi_image_free(rgb);
+		return;
+	}
+
+	const uint32_t dw = g_dispW;
+	const uint32_t dh = g_dispH;
+	const uint32_t yStart = (dh * (uint32_t)stripIdx) / FX36_VIDEO_STRIPS;
+	const uint32_t yEnd   = (dh * (uint32_t)(stripIdx + 1)) / FX36_VIDEO_STRIPS;
+	const uint32_t dstH   = yEnd - yStart;
+	const uint32_t srcStride = (uint32_t)w * 3;
+
+	if ((uint32_t)w == dw && (uint32_t)h == dstH) {
+		/* Ultra-fast 1:1 720p path (zero scaling, zero division!) */
+		const unsigned char *s = rgb;
+		uint32_t *d = dstBuf + yStart * dw;
+		const uint32_t count = dw * dstH;
+		for (uint32_t i = 0; i < count; i++) {
+			d[i] = ((uint32_t)s[2] << 24) | ((uint32_t)s[1] << 16) |
+			       ((uint32_t)s[0] << 8) | 0xFFU;
+			s += 3;
+		}
+	} else {
+		/* Scaled path (e.g. when Xbox is in 640x480 kernel mode on 1080i) */
+		int sxLut[1280];
+		const uint32_t maxW = (dw <= 1280) ? dw : 1280;
+		for (uint32_t x = 0; x < maxW; x++)
+			sxLut[x] = (int)((x * (uint32_t)w) / dw) * 3;
+
+		for (uint32_t dy = 0; dy < dstH; dy++) {
+			const unsigned char *srcRow = rgb + ((dy * (uint32_t)h) / dstH) * srcStride;
+			uint32_t *d = dstBuf + (yStart + dy) * dw;
+			for (uint32_t x = 0; x < maxW; x++) {
+				const unsigned char *p = srcRow + sxLut[x];
+				d[x] = ((uint32_t)p[2] << 24) | ((uint32_t)p[1] << 16) |
+				       ((uint32_t)p[0] << 8) | 0xFFU;
+			}
+		}
+	}
+
+	stbi_image_free(rgb);
+}
+
+/* ---- Strip Decoder Worker Thread (HW Thread 2 & HW Thread 5) ---- */
+static uint32_t strip_worker_main(void *ctx)
+{
+	int myStrip = (int)(intptr_t)ctx;
+	uint32_t lastGen = 0;
+
+	while (g_running) {
+		pthread_mutex_lock(&g_stripLock);
+		while (g_running && g_jobGen == lastGen)
+			pthread_cond_wait(&g_stripStartCond, &g_stripLock);
+		if (!g_running) {
+			pthread_mutex_unlock(&g_stripLock);
+			break;
+		}
+		lastGen = g_jobGen;
+		const unsigned char *jpeg = g_stripJpeg[myStrip];
+		uint32_t len = g_stripLen[myStrip];
+		uint32_t *dst = g_jobTargetBuf;
+		pthread_mutex_unlock(&g_stripLock);
+
+		decode_strip_into(myStrip, jpeg, len, dst);
+
+		pthread_mutex_lock(&g_stripLock);
+		g_workersDone++;
+		if (g_workersDone >= FX36_VIDEO_STRIPS - 1)
+			pthread_cond_signal(&g_stripDoneCond);
+		pthread_mutex_unlock(&g_stripLock);
+	}
+	return 0;
+}
+
 /* ---- Background Thread (HW Thread 4): 48 kHz Stereo Audio Output ---- */
 static uint32_t audio_thread_main(void *ctx)
 {
 	(void)ctx;
-	if (!NT_SUCCESS(xsdk_audio_open(XSDK_AUDIO_FRAMES_AHEAD_DEFAULT))) {
-		xsdk_log_write("fx36: xsdk_audio_open failed");
+	if (!NT_SUCCESS(xsdk_audio_open(XSDK_AUDIO_FRAMES_AHEAD_DEFAULT)))
 		return 1;
-	}
 
 	const float inv32768 = 1.0f / 32768.0f;
 
@@ -152,7 +246,6 @@ static uint32_t audio_thread_main(void *ctx)
 		uint32_t rd = g_audioRead;
 		uint32_t wr = g_audioWrite;
 		if (wr != rd && g_connected) {
-			/* If buffer drifted > 12 frames ahead, skip ahead to keep latency low */
 			if (wr - rd > 12) {
 				rd = wr - 4;
 				g_audioRead = rd;
@@ -164,7 +257,6 @@ static uint32_t audio_thread_main(void *ctx)
 				fl[i] = (float)pcm[i * 2] * inv32768;
 				fr[i] = (float)pcm[i * 2 + 1] * inv32768;
 			}
-			/* Silence center, LFE, back left, back right */
 			memset(out + 2 * XSDK_AUDIO_FRAME_SAMPLES, 0,
 				4 * XSDK_AUDIO_FRAME_SAMPLES * sizeof(float));
 			__asm__ volatile("lwsync" ::: "memory");
@@ -193,19 +285,10 @@ static bool recv_exact(int sock, void *buf, size_t len, uint32_t myGen)
 	return total == len;
 }
 
-/* ---- Background Thread (HW Thread 2): TCP MJPEG Receive + Fast LUT Scale ---- */
+/* ---- Background Thread (HW Thread 1): TCP Receiver + Strip 0 Decoder ---- */
 static uint32_t video_thread_main(void *ctx)
 {
 	(void)ctx;
-	unsigned char *jpegBuf = (unsigned char *)malloc(FX36_MAX_FRAME_BYTES);
-	int *sxLut = (int *)malloc(g_dispW * sizeof(int));
-	if (!jpegBuf || !sxLut) {
-		free(jpegBuf);
-		free(sxLut);
-		return 1;
-	}
-
-	int lastSrcW = -1;
 	int backIdx = 1;
 
 	while (g_running) {
@@ -230,14 +313,8 @@ static uint32_t video_thread_main(void *ctx)
 		memset(&addr, 0, sizeof addr);
 		addr.sin_family = AF_INET;
 		addr.sin_port = htons(g_videoPort);
-		if (inet_pton(AF_INET, targetIp, &addr.sin_addr) != 1) {
-			close(sock);
-			g_connected = false;
-			xsdk_thread_sleep(1000);
-			continue;
-		}
-
-		if (connect(sock, (struct sockaddr *)&addr, sizeof addr) != 0) {
+		if (inet_pton(AF_INET, targetIp, &addr.sin_addr) != 1 ||
+		    connect(sock, (struct sockaddr *)&addr, sizeof addr) != 0) {
 			close(sock);
 			g_connected = false;
 			xsdk_thread_sleep(1000);
@@ -247,64 +324,56 @@ static uint32_t video_thread_main(void *ctx)
 		g_connected = true;
 
 		while (g_running && g_ipGeneration == myGen) {
-			FX36_VideoHeader hdr;
+			FX36_StripVideoHeader hdr;
 			if (!recv_exact(sock, &hdr, sizeof hdr, myGen))
 				break;
 
 			uint32_t magic = ntohl(hdr.magic);
-			uint32_t size  = ntohl(hdr.payloadSize);
-			if (magic != FX36_MAGIC_VIDEO || size == 0 || size > FX36_MAX_FRAME_BYTES)
+			if (magic != FX36_MAGIC_VIDEO3)
 				break;
 
-			if (!recv_exact(sock, jpegBuf, size, myGen))
-				break;
-
-			int w = 0, h = 0, comp = 0;
-			unsigned char *rgb = stbi_load_from_memory(jpegBuf, (int)size, &w, &h, &comp, 3);
-			if (rgb && w > 0 && h > 0) {
-				const uint32_t dw = g_dispW;
-				const uint32_t dh = g_dispH;
-
-				if (w != lastSrcW) {
-					for (uint32_t x = 0; x < dw; x++)
-						sxLut[x] = (int)((x * (uint32_t)w) / dw) * 3;
-					lastSrcW = w;
+			bool sizesOk = true;
+			for (int s = 0; s < FX36_VIDEO_STRIPS; s++) {
+				g_stripLen[s] = ntohl(hdr.stripSize[s]);
+				if (g_stripLen[s] == 0 || g_stripLen[s] > MAX_STRIP_BYTES) {
+					sizesOk = false;
+					break;
 				}
-
-				uint32_t *dstBuf = g_frameBuf[backIdx];
-				const uint32_t srcStride = (uint32_t)w * 3;
-
-				if ((uint32_t)w == dw) {
-					/* Fast path: 1:1 horizontal width (zero LUT indirection!) */
-					for (uint32_t y = 0; y < dh; y++) {
-						const unsigned char *s = rgb + ((y * (uint32_t)h) / dh) * srcStride;
-						uint32_t *d = dstBuf + y * dw;
-						for (uint32_t x = 0; x < dw; x++) {
-							d[x] = ((uint32_t)s[2] << 24) | ((uint32_t)s[1] << 16) |
-							       ((uint32_t)s[0] << 8) | 0xFFU;
-							s += 3;
-						}
-					}
-				} else {
-					for (uint32_t y = 0; y < dh; y++) {
-						const unsigned char *srcRow = rgb + ((y * (uint32_t)h) / dh) * srcStride;
-						uint32_t *d = dstBuf + y * dw;
-						for (uint32_t x = 0; x < dw; x++) {
-							const unsigned char *p = srcRow + sxLut[x];
-							d[x] = ((uint32_t)p[2] << 24) | ((uint32_t)p[1] << 16) |
-							       ((uint32_t)p[0] << 8) | 0xFFU;
-						}
-					}
-				}
-				stbi_image_free(rgb);
-
-				/* Zero-memcpy pointer swap! */
-				pthread_mutex_lock(&g_frameLock);
-				g_frontIdx = backIdx;
-				backIdx = 1 - backIdx;
-				g_hasFrame = true;
-				pthread_mutex_unlock(&g_frameLock);
 			}
+			if (!sizesOk)
+				break;
+
+			bool rxOk = true;
+			for (int s = 0; s < FX36_VIDEO_STRIPS; s++) {
+				if (!recv_exact(sock, g_stripJpeg[s], g_stripLen[s], myGen)) {
+					rxOk = false;
+					break;
+				}
+			}
+			if (!rxOk)
+				break;
+
+			/* Dispatch Strips 1 & 2 to Core 1 & Core 2, decode Strip 0 here on Core 0! */
+			pthread_mutex_lock(&g_stripLock);
+			g_jobTargetBuf = g_frameBuf[backIdx];
+			g_workersDone = 0;
+			g_jobGen++;
+			pthread_cond_broadcast(&g_stripStartCond);
+			pthread_mutex_unlock(&g_stripLock);
+
+			decode_strip_into(0, g_stripJpeg[0], g_stripLen[0], g_frameBuf[backIdx]);
+
+			pthread_mutex_lock(&g_stripLock);
+			while (g_running && g_workersDone < FX36_VIDEO_STRIPS - 1)
+				pthread_cond_wait(&g_stripDoneCond, &g_stripLock);
+			pthread_mutex_unlock(&g_stripLock);
+
+			/* Zero-memcpy pointer swap! */
+			pthread_mutex_lock(&g_frameLock);
+			g_frontIdx = backIdx;
+			backIdx = 1 - backIdx;
+			g_hasFrame = true;
+			pthread_mutex_unlock(&g_frameLock);
 		}
 
 		g_connected = false;
@@ -313,8 +382,6 @@ static uint32_t video_thread_main(void *ctx)
 		xsdk_thread_sleep(400);
 	}
 
-	free(jpegBuf);
-	free(sxLut);
 	return 0;
 }
 
@@ -337,7 +404,10 @@ int main(void)
 	g_dispH = height;
 	g_frameBuf[0] = (uint32_t *)calloc((size_t)width * height, sizeof(uint32_t));
 	g_frameBuf[1] = (uint32_t *)calloc((size_t)width * height, sizeof(uint32_t));
-	if (!g_frameBuf[0] || !g_frameBuf[1]) {
+	for (int s = 0; s < FX36_VIDEO_STRIPS; s++)
+		g_stripJpeg[s] = (unsigned char *)malloc(MAX_STRIP_BYTES);
+
+	if (!g_frameBuf[0] || !g_frameBuf[1] || !g_stripJpeg[0] || !g_stripJpeg[1] || !g_stripJpeg[2]) {
 		xsdk_present_close();
 		xsdk_gpu_close();
 		return 1;
@@ -362,7 +432,6 @@ int main(void)
 	bool savedFlash = false;
 	uint32_t savedTimer = 0;
 
-	/* Setup non-blocking UDP socket for gamepad input + rumble + audio receive */
 	int udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	if (udpSock >= 0) {
 		int flags = fcntl(udpSock, F_GETFL, 0);
@@ -376,10 +445,11 @@ int main(void)
 	phoneInputAddr.sin_port = htons(g_inputPort);
 	inet_pton(AF_INET, g_phoneIp, &phoneInputAddr.sin_addr);
 
-	/* Launch Video Thread (HW Thread 2) and Audio Thread (HW Thread 4) */
-	HANDLE videoThread = 0;
-	HANDLE audioThread = 0;
-	xsdk_thread_create_on(&videoThread, 131072, video_thread_main, NULL, 2);
+	/* Launch 3-core parallel video workers + audio thread */
+	HANDLE worker1 = 0, worker2 = 0, videoThread = 0, audioThread = 0;
+	xsdk_thread_create_on(&worker1, 131072, strip_worker_main, (void *)(intptr_t)1, 2);
+	xsdk_thread_create_on(&worker2, 131072, strip_worker_main, (void *)(intptr_t)2, 5);
+	xsdk_thread_create_on(&videoThread, 131072, video_thread_main, NULL, 1);
 	xsdk_thread_create_on(&audioThread, 65536, audio_thread_main, NULL, 4);
 
 	uint16_t prevButtons = 0;
@@ -393,7 +463,6 @@ int main(void)
 		if (savedTimer > 0 && --savedTimer == 0)
 			savedFlash = false;
 
-		/* 1. Read Controller 0 */
 		INPUT_STATE input = { 0 };
 		if (XamInputGetState(0, 0, &input) == ERROR_SUCCESS) {
 			uint16_t btns = input.gamepad.buttons;
@@ -462,7 +531,7 @@ int main(void)
 			}
 		}
 
-		/* 2. Drain ALL Pending UDP Packets (Audio + Rumble) */
+		/* Drain pending UDP packets (Audio + Rumble) */
 		if (udpSock >= 0) {
 			for (int n = 0; n < 32; n++) {
 				ssize_t rcv = recvfrom(udpSock, udpRxBuf, sizeof udpRxBuf, 0, NULL, NULL);
@@ -476,7 +545,6 @@ int main(void)
 				if (magic == FX36_MAGIC_AUDIO && rcv >= (ssize_t)(8 + FX36_AUDIO_SAMPLES * 4)) {
 					uint32_t wr = g_audioWrite;
 					if (wr - g_audioRead < AUDIO_RING_SLOTS) {
-						/* Phone sends Big-Endian int16 -> native PowerPC int16! */
 						memcpy(g_audioRing[wr & AUDIO_RING_MASK], udpRxBuf + 8, FX36_AUDIO_SAMPLES * 4);
 						__asm__ volatile("lwsync" ::: "memory");
 						g_audioWrite = wr + 1;
@@ -490,7 +558,7 @@ int main(void)
 			}
 		}
 
-		/* 3. Present Latest Frame or Built-In Menu */
+		/* Present Latest Frame or Built-In Menu */
 		uint32_t address = 0;
 		if (!NT_SUCCESS(xsdk_present_begin(&address, BEGIN_TIMEOUT_MS)))
 			break;
@@ -525,12 +593,12 @@ int main(void)
 
 				char infoLine[192];
 				snprintf(infoLine, sizeof infoLine,
-					"Xbox IP : %s   (%ux%u)\n"
+					"Xbox IP : %s   (%ux%u 3-Core 720p)\n"
 					"Status  : %s%s",
 					xboxIpStr, (unsigned)width, (unsigned)height,
 					savedFlash ? "Saved! Connecting" : "Connecting", d);
 
-				xsdk_text_draw(mx, y0, titleSc, 0xFFFF9922, "FACTORIO XBOX 360");
+				xsdk_text_draw(mx, y0, titleSc, 0xFFFF9922, "FACTORIO XBOX 360 HD");
 				xsdk_text_draw(mx, y0 + lh * 3, sc, 0xFFCCCCCC, infoLine);
 				xsdk_text_draw(mx, y0 + lh * 6, sc, 0xFF66EEFF, editLine);
 				xsdk_text_draw(mx, y0 + lh * 9, sc, 0xFFFFFFFF, "D-Pad L/R: Select   U/D: +/-1");
@@ -544,6 +612,12 @@ int main(void)
 		xsdk_present_end();
 	}
 
+	/* Wake strip workers to exit cleanly */
+	pthread_mutex_lock(&g_stripLock);
+	pthread_cond_broadcast(&g_stripStartCond);
+	pthread_cond_broadcast(&g_stripDoneCond);
+	pthread_mutex_unlock(&g_stripLock);
+
 	INPUT_VIBRATION stopVib = { 0, 0 };
 	XamInputSetState(0, 0, &stopVib);
 
@@ -555,5 +629,7 @@ int main(void)
 	xsdk_gpu_close();
 	free(g_frameBuf[0]);
 	free(g_frameBuf[1]);
+	for (int s = 0; s < FX36_VIDEO_STRIPS; s++)
+		free(g_stripJpeg[s]);
 	return 0;
 }
