@@ -1,14 +1,10 @@
 /*
  * FactorioXboxClient (xenosworks/xsdk -> native Aurora default.xex)
- * Runs directly on Xbox 360 Freeboot / RGH Dashboard (Aurora) with Wi-Fi & LAN!
- *
- * Menu controls (works cleanly on 480p / 720p / 1080i / 1080p without XAM keyboard):
- *   D-Pad Left / Right   Select IP octet (1..4)
- *   D-Pad Up / Down      +1 / -1
- *   LB / RB              -10 / +10
- *   [A]                  Save IP to fx36.ini & Reconnect
- *   [B]                  Exit to Aurora (on menu)
- *   [LB+RB+BACK+START]   Exit to Aurora (anytime in-game)
+ * Optimized v2:
+ *   - Zero-memcpy double-buffered video (HW Thread 2) with LUT scaling & -O3
+ *   - 48 kHz Stereo Audio over UDP via xsdk_audio_* (HW Thread 4)
+ *   - 60 Hz Xbox 360 Gamepad + Rumble over UDP (HW Thread 0)
+ *   - Built-in D-Pad IP editor (works cleanly on 480p / 720p / 1080i / 1080p)
  */
 
 #include <arpa/inet.h>
@@ -25,6 +21,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "xsdk/audio.h"
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
@@ -41,7 +38,7 @@
 
 #include "../protocol/fx36_protocol.h"
 
-/* Increase XAM socket buffers to max (63 KB) for smooth Wi-Fi/LAN video streaming */
+/* Max XAM socket buffers (63 KB) for smooth Wi-Fi/LAN video + audio */
 const XsdkNetworkLimits xsdk_network_limits = {
 	.stream_sockets   = 8,
 	.datagram_sockets = 4,
@@ -53,6 +50,8 @@ enum {
 	BUFFERS          = 2,
 	SWAP_INTERVAL    = 1,
 	BEGIN_TIMEOUT_MS = 5000,
+	AUDIO_RING_SLOTS = 32, /* power of 2 */
+	AUDIO_RING_MASK  = AUDIO_RING_SLOTS - 1,
 };
 
 /* ---- Config ---- */
@@ -62,14 +61,20 @@ static uint16_t g_videoPort   = FX36_VIDEO_PORT;
 static uint16_t g_inputPort   = FX36_INPUT_PORT;
 static volatile uint32_t g_ipGeneration = 1;
 
-/* ---- Shared State between Video Thread and Main Thread ---- */
+/* ---- Zero-Memcpy Double-Buffered Video ---- */
 static pthread_mutex_t g_frameLock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t       *g_framePixels = NULL;
-static uint32_t        g_dispW = 1280;
-static uint32_t        g_dispH = 720;
-static volatile bool   g_hasFrame = false;
+static uint32_t       *g_frameBuf[2] = { NULL, NULL };
+static volatile int    g_frontIdx  = 0;
+static volatile bool   g_hasFrame  = false;
 static volatile bool   g_connected = false;
-static volatile bool   g_running = true;
+static volatile bool   g_running   = true;
+static uint32_t        g_dispW     = 1280;
+static uint32_t        g_dispH     = 720;
+
+/* ---- Lock-Free-ish Audio Ring Buffer (256 stereo int16 samples per slot) ---- */
+static int16_t          g_audioRing[AUDIO_RING_SLOTS][FX36_AUDIO_SAMPLES * 2];
+static volatile uint32_t g_audioWrite = 0;
+static volatile uint32_t g_audioRead  = 0;
 
 static void trim_line(char *s)
 {
@@ -96,10 +101,8 @@ static void load_config(void)
 	FILE *f = NULL;
 	for (int i = 0; paths[i] && !f; i++)
 		f = fopen(paths[i], "r");
-	if (!f) {
-		xsdk_log_write("fx36: fx36.ini not found, using default %s:%u", g_phoneIp, (unsigned)g_videoPort);
+	if (!f)
 		return;
-	}
 	char line[256];
 	while (fgets(line, sizeof line, f)) {
 		trim_line(line);
@@ -115,22 +118,66 @@ static void load_config(void)
 		}
 	}
 	fclose(f);
-	xsdk_log_write("fx36: loaded config -> %s:%u (udp %u)", g_phoneIp, (unsigned)g_videoPort, (unsigned)g_inputPort);
 }
 
 static void save_config(const char *ip)
 {
 	FILE *f = fopen("game:\\fx36.ini", "w");
-	if (!f) {
-		xsdk_log_write("fx36: failed to save game:\\fx36.ini");
+	if (!f)
 		return;
-	}
 	fprintf(f, "# Factorio Xbox 360 Stream Config\n");
 	fprintf(f, "ip=%s\n", ip);
 	fprintf(f, "video_port=%u\n", (unsigned)g_videoPort);
 	fprintf(f, "input_port=%u\n", (unsigned)g_inputPort);
 	fclose(f);
-	xsdk_log_write("fx36: saved phone IP %s to game:\\fx36.ini", ip);
+}
+
+/* ---- Background Thread (HW Thread 4): 48 kHz Stereo Audio Output ---- */
+static uint32_t audio_thread_main(void *ctx)
+{
+	(void)ctx;
+	if (!NT_SUCCESS(xsdk_audio_open(XSDK_AUDIO_FRAMES_AHEAD_DEFAULT))) {
+		xsdk_log_write("fx36: xsdk_audio_open failed");
+		return 1;
+	}
+
+	const float inv32768 = 1.0f / 32768.0f;
+
+	while (g_running) {
+		float *out = NULL;
+		NTSTATUS st = xsdk_audio_next_frame(50, &out);
+		if (!NT_SUCCESS(st) || !out)
+			continue;
+
+		uint32_t rd = g_audioRead;
+		uint32_t wr = g_audioWrite;
+		if (wr != rd && g_connected) {
+			/* If buffer drifted > 12 frames ahead, skip ahead to keep latency low */
+			if (wr - rd > 12) {
+				rd = wr - 4;
+				g_audioRead = rd;
+			}
+			const int16_t *pcm = g_audioRing[rd & AUDIO_RING_MASK];
+			float *fl = out + XSDK_AUDIO_FRONT_LEFT * XSDK_AUDIO_FRAME_SAMPLES;
+			float *fr = out + XSDK_AUDIO_FRONT_RIGHT * XSDK_AUDIO_FRAME_SAMPLES;
+			for (uint32_t i = 0; i < XSDK_AUDIO_FRAME_SAMPLES; i++) {
+				fl[i] = (float)pcm[i * 2] * inv32768;
+				fr[i] = (float)pcm[i * 2 + 1] * inv32768;
+			}
+			/* Silence center, LFE, back left, back right */
+			memset(out + 2 * XSDK_AUDIO_FRAME_SAMPLES, 0,
+				4 * XSDK_AUDIO_FRAME_SAMPLES * sizeof(float));
+			__asm__ volatile("lwsync" ::: "memory");
+			g_audioRead = rd + 1;
+		} else {
+			memset(out, 0, XSDK_AUDIO_FRAME_FLOATS * sizeof(float));
+		}
+
+		xsdk_audio_queue_frame();
+	}
+
+	xsdk_audio_close();
+	return 0;
 }
 
 static bool recv_exact(int sock, void *buf, size_t len, uint32_t myGen)
@@ -146,18 +193,20 @@ static bool recv_exact(int sock, void *buf, size_t len, uint32_t myGen)
 	return total == len;
 }
 
-/* ---- Background Thread (HW Thread 2): TCP MJPEG Receive + Decode + Scale ---- */
+/* ---- Background Thread (HW Thread 2): TCP MJPEG Receive + Fast LUT Scale ---- */
 static uint32_t video_thread_main(void *ctx)
 {
 	(void)ctx;
 	unsigned char *jpegBuf = (unsigned char *)malloc(FX36_MAX_FRAME_BYTES);
-	uint32_t *scratchPixels = (uint32_t *)malloc((size_t)g_dispW * g_dispH * sizeof(uint32_t));
-	if (!jpegBuf || !scratchPixels) {
-		xsdk_log_write("fx36: video thread out of memory");
+	int *sxLut = (int *)malloc(g_dispW * sizeof(int));
+	if (!jpegBuf || !sxLut) {
 		free(jpegBuf);
-		free(scratchPixels);
+		free(sxLut);
 		return 1;
 	}
+
+	int lastSrcW = -1;
+	int backIdx = 1;
 
 	while (g_running) {
 		char targetIp[64];
@@ -196,7 +245,6 @@ static uint32_t video_thread_main(void *ctx)
 		}
 
 		g_connected = true;
-		xsdk_log_write("fx36: connected to %s:%u", targetIp, (unsigned)g_videoPort);
 
 		while (g_running && g_ipGeneration == myGen) {
 			FX36_VideoHeader hdr;
@@ -212,26 +260,48 @@ static uint32_t video_thread_main(void *ctx)
 				break;
 
 			int w = 0, h = 0, comp = 0;
-			unsigned char *rgba = stbi_load_from_memory(jpegBuf, (int)size, &w, &h, &comp, 4);
-			if (rgba && w > 0 && h > 0) {
+			unsigned char *rgb = stbi_load_from_memory(jpegBuf, (int)size, &w, &h, &comp, 3);
+			if (rgb && w > 0 && h > 0) {
 				const uint32_t dw = g_dispW;
 				const uint32_t dh = g_dispH;
-				for (uint32_t y = 0; y < dh; y++) {
-					int sy = (int)((y * (uint32_t)h) / dh);
-					const unsigned char *srcRow = rgba + ((size_t)sy * (size_t)w * 4);
-					uint32_t *dstRow = scratchPixels + ((size_t)y * dw);
-					for (uint32_t x = 0; x < dw; x++) {
-						int sx = (int)((x * (uint32_t)w) / dw);
-						const unsigned char *p = srcRow + ((size_t)sx * 4);
-						/* xsdk front buffer holds bytes B, G, R, A -> big-endian word 0xBBGGRRAA */
-						dstRow[x] = ((uint32_t)p[2] << 24) | ((uint32_t)p[1] << 16) |
-						            ((uint32_t)p[0] << 8) | 0xFFU;
+
+				if (w != lastSrcW) {
+					for (uint32_t x = 0; x < dw; x++)
+						sxLut[x] = (int)((x * (uint32_t)w) / dw) * 3;
+					lastSrcW = w;
+				}
+
+				uint32_t *dstBuf = g_frameBuf[backIdx];
+				const uint32_t srcStride = (uint32_t)w * 3;
+
+				if ((uint32_t)w == dw) {
+					/* Fast path: 1:1 horizontal width (zero LUT indirection!) */
+					for (uint32_t y = 0; y < dh; y++) {
+						const unsigned char *s = rgb + ((y * (uint32_t)h) / dh) * srcStride;
+						uint32_t *d = dstBuf + y * dw;
+						for (uint32_t x = 0; x < dw; x++) {
+							d[x] = ((uint32_t)s[2] << 24) | ((uint32_t)s[1] << 16) |
+							       ((uint32_t)s[0] << 8) | 0xFFU;
+							s += 3;
+						}
+					}
+				} else {
+					for (uint32_t y = 0; y < dh; y++) {
+						const unsigned char *srcRow = rgb + ((y * (uint32_t)h) / dh) * srcStride;
+						uint32_t *d = dstBuf + y * dw;
+						for (uint32_t x = 0; x < dw; x++) {
+							const unsigned char *p = srcRow + sxLut[x];
+							d[x] = ((uint32_t)p[2] << 24) | ((uint32_t)p[1] << 16) |
+							       ((uint32_t)p[0] << 8) | 0xFFU;
+						}
 					}
 				}
-				stbi_image_free(rgba);
+				stbi_image_free(rgb);
 
+				/* Zero-memcpy pointer swap! */
 				pthread_mutex_lock(&g_frameLock);
-				memcpy(g_framePixels, scratchPixels, (size_t)dw * dh * sizeof(uint32_t));
+				g_frontIdx = backIdx;
+				backIdx = 1 - backIdx;
 				g_hasFrame = true;
 				pthread_mutex_unlock(&g_frameLock);
 			}
@@ -240,12 +310,11 @@ static uint32_t video_thread_main(void *ctx)
 		g_connected = false;
 		g_hasFrame = false;
 		close(sock);
-		xsdk_log_write("fx36: disconnected, retrying...");
 		xsdk_thread_sleep(400);
 	}
 
 	free(jpegBuf);
-	free(scratchPixels);
+	free(sxLut);
 	return 0;
 }
 
@@ -254,23 +323,21 @@ int main(void)
 	load_config();
 
 	NTSTATUS status = xsdk_gpu_open();
-	if (!NT_SUCCESS(status)) {
-		xsdk_log_write("fx36: xsdk_gpu_open failed: 0x%08X", (unsigned)status);
+	if (!NT_SUCCESS(status))
 		return 1;
-	}
 
 	uint32_t width = 0, height = 0;
 	status = xsdk_present_open(XSDK_DISPLAY_720P, BUFFERS, SWAP_INTERVAL, &width, &height);
 	if (!NT_SUCCESS(status)) {
-		xsdk_log_write("fx36: xsdk_present_open failed: 0x%08X", (unsigned)status);
 		xsdk_gpu_close();
 		return 1;
 	}
 
 	g_dispW = width;
 	g_dispH = height;
-	g_framePixels = (uint32_t *)calloc((size_t)width * height, sizeof(uint32_t));
-	if (!g_framePixels) {
+	g_frameBuf[0] = (uint32_t *)calloc((size_t)width * height, sizeof(uint32_t));
+	g_frameBuf[1] = (uint32_t *)calloc((size_t)width * height, sizeof(uint32_t));
+	if (!g_frameBuf[0] || !g_frameBuf[1]) {
 		xsdk_present_close();
 		xsdk_gpu_close();
 		return 1;
@@ -278,12 +345,10 @@ int main(void)
 
 	bool textReady = NT_SUCCESS(xsdk_text_open());
 
-	/* Query Xbox 360 own IP for display on menu */
 	char xboxIpStr[32] = "...";
 	struct in_addr myAddr;
 	if (xsdk_net_address(&myAddr) == 0) {
 		inet_ntop(AF_INET, &myAddr, xboxIpStr, sizeof xboxIpStr);
-		/* If no fx36.ini existed yet, default phone IP subnet to match Xbox subnet */
 		if (strcmp(g_phoneIp, "192.168.0.100") == 0) {
 			int xb[4] = { 192, 168, 0, 1 };
 			parse_ip_octets(xboxIpStr, xb);
@@ -293,11 +358,11 @@ int main(void)
 
 	int editOct[4] = { 192, 168, 0, 100 };
 	parse_ip_octets(g_phoneIp, editOct);
-	int selOct = 3; /* Start cursor on the last octet (most common to edit) */
+	int selOct = 3;
 	bool savedFlash = false;
 	uint32_t savedTimer = 0;
 
-	/* Setup non-blocking UDP socket for 60 Hz gamepad input + rumble feedback */
+	/* Setup non-blocking UDP socket for gamepad input + rumble + audio receive */
 	int udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	if (udpSock >= 0) {
 		int flags = fcntl(udpSock, F_GETFL, 0);
@@ -311,21 +376,22 @@ int main(void)
 	phoneInputAddr.sin_port = htons(g_inputPort);
 	inet_pton(AF_INET, g_phoneIp, &phoneInputAddr.sin_addr);
 
-	/* Launch TCP video + JPEG decode thread on hardware thread 2 */
+	/* Launch Video Thread (HW Thread 2) and Audio Thread (HW Thread 4) */
 	HANDLE videoThread = 0;
+	HANDLE audioThread = 0;
 	xsdk_thread_create_on(&videoThread, 131072, video_thread_main, NULL, 2);
+	xsdk_thread_create_on(&audioThread, 65536, audio_thread_main, NULL, 4);
 
 	uint16_t prevButtons = 0;
 	uint32_t holdTimer = 0;
 	uint32_t inputSeq = 0;
 	uint32_t animFrame = 0;
+	unsigned char udpRxBuf[1500];
 
 	while (g_running) {
 		animFrame++;
-		if (savedTimer > 0) {
-			savedTimer--;
-			if (savedTimer == 0) savedFlash = false;
-		}
+		if (savedTimer > 0 && --savedTimer == 0)
+			savedFlash = false;
 
 		/* 1. Read Controller 0 */
 		INPUT_STATE input = { 0 };
@@ -341,7 +407,6 @@ int main(void)
 				break;
 			}
 
-			/* Built-in D-Pad IP editor when on menu screen */
 			if (!g_connected) {
 				if (pressed & INPUT_GAMEPAD_B) {
 					g_running = false;
@@ -382,7 +447,6 @@ int main(void)
 					savedTimer = 120;
 				}
 			} else if (udpSock >= 0) {
-				/* Connected -> forward gamepad state to Factorio on phone */
 				FX36_InputPacket pkt;
 				pkt.magic        = htonl(FX36_MAGIC_INPUT);
 				pkt.seq          = htonl(++inputSeq);
@@ -398,13 +462,31 @@ int main(void)
 			}
 		}
 
-		/* 2. Receive Rumble Feedback over UDP */
+		/* 2. Drain ALL Pending UDP Packets (Audio + Rumble) */
 		if (udpSock >= 0) {
-			FX36_RumblePacket rmb;
-			ssize_t rcv = recvfrom(udpSock, &rmb, sizeof rmb, 0, NULL, NULL);
-			if (rcv == (ssize_t)sizeof rmb && ntohl(rmb.magic) == FX36_MAGIC_RUMBLE) {
-				INPUT_VIBRATION vib = { ntohs(rmb.leftMotor), ntohs(rmb.rightMotor) };
-				XamInputSetState(0, 0, &vib);
+			for (int n = 0; n < 32; n++) {
+				ssize_t rcv = recvfrom(udpSock, udpRxBuf, sizeof udpRxBuf, 0, NULL, NULL);
+				if (rcv < 8)
+					break;
+
+				uint32_t magic;
+				memcpy(&magic, udpRxBuf, 4);
+				magic = ntohl(magic);
+
+				if (magic == FX36_MAGIC_AUDIO && rcv >= (ssize_t)(8 + FX36_AUDIO_SAMPLES * 4)) {
+					uint32_t wr = g_audioWrite;
+					if (wr - g_audioRead < AUDIO_RING_SLOTS) {
+						/* Phone sends Big-Endian int16 -> native PowerPC int16! */
+						memcpy(g_audioRing[wr & AUDIO_RING_MASK], udpRxBuf + 8, FX36_AUDIO_SAMPLES * 4);
+						__asm__ volatile("lwsync" ::: "memory");
+						g_audioWrite = wr + 1;
+					}
+				} else if (magic == FX36_MAGIC_RUMBLE && rcv >= (ssize_t)sizeof(FX36_RumblePacket)) {
+					FX36_RumblePacket rmb;
+					memcpy(&rmb, udpRxBuf, sizeof rmb);
+					INPUT_VIBRATION vib = { ntohs(rmb.leftMotor), ntohs(rmb.rightMotor) };
+					XamInputSetState(0, 0, &vib);
+				}
 			}
 		}
 
@@ -418,7 +500,8 @@ int main(void)
 			if (NT_SUCCESS(xsdk_texture_init(&frameTex, XSDK_FORMAT_A8R8G8B8, width, height, 1, true))) {
 				xsdk_texture_attach(&frameTex, xsdk_present_pixels(address));
 				pthread_mutex_lock(&g_frameLock);
-				xsdk_texture_upload(&frameTex, 0, g_framePixels, width * 4);
+				const uint32_t *src = g_frameBuf[g_frontIdx];
+				xsdk_texture_upload(&frameTex, 0, src, width * 4);
 				pthread_mutex_unlock(&g_frameLock);
 			}
 		} else {
@@ -461,7 +544,6 @@ int main(void)
 		xsdk_present_end();
 	}
 
-	/* Clean shutdown -> returns cleanly to Aurora */
 	INPUT_VIBRATION stopVib = { 0, 0 };
 	XamInputSetState(0, 0, &stopVib);
 
@@ -471,6 +553,7 @@ int main(void)
 		xsdk_text_close();
 	xsdk_present_close();
 	xsdk_gpu_close();
-	free(g_framePixels);
+	free(g_frameBuf[0]);
+	free(g_frameBuf[1]);
 	return 0;
 }

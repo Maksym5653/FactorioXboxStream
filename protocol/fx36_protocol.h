@@ -27,6 +27,9 @@ typedef uint32_t           fx_u32;
 #define FX36_MAGIC_VIDEO   0x46583336U /* "FX36" */
 #define FX36_MAGIC_INPUT   0x494E3336U /* "IN36" */
 #define FX36_MAGIC_RUMBLE  0x524D3336U /* "RM36" */
+#define FX36_MAGIC_AUDIO   0x41553336U /* "AU36" */
+
+#define FX36_AUDIO_SAMPLES 256         /* 256 stereo 48kHz int16 samples per UDP packet (1024 bytes PCM) */
 
 #define FX36_MAX_FRAME_BYTES (2 * 1024 * 1024) /* 2 MB safety limit per JPEG frame */
 
