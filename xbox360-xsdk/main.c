@@ -2,9 +2,13 @@
  * FactorioXboxClient (xenosworks/xsdk -> native Aurora default.xex)
  * Runs directly on Xbox 360 Freeboot / RGH Dashboard (Aurora) with Wi-Fi & LAN!
  *
- * Controls on menu screen:
- *   [X]                     Open Xbox 360 on-screen keyboard to enter Phone IP (auto-saved to fx36.ini)
- *   [LB + RB + BACK + START] Exit to Aurora (also works in-game, or use Xbox Guide -> Home)
+ * Menu controls (works cleanly on 480p / 720p / 1080i / 1080p without XAM keyboard):
+ *   D-Pad Left / Right   Select IP octet (1..4)
+ *   D-Pad Up / Down      +1 / -1
+ *   LB / RB              -10 / +10
+ *   [A]                  Save IP to fx36.ini & Reconnect
+ *   [B]                  Exit to Aurora (on menu)
+ *   [LB+RB+BACK+START]   Exit to Aurora (anytime in-game)
  */
 
 #include <arpa/inet.h>
@@ -29,7 +33,6 @@
 #include "xsdk/text.h"
 #include "xsdk/texture.h"
 #include "xsdk/thread.h"
-#include "xsdk/xam.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -76,25 +79,15 @@ static void trim_line(char *s)
 	}
 }
 
-static void ascii_to_utf16(const char *src, uint16_t *dst, size_t maxChars)
+static void parse_ip_octets(const char *ip, int oct[4])
 {
-	size_t i = 0;
-	while (src[i] && i + 1 < maxChars) {
-		dst[i] = (uint16_t)(unsigned char)src[i];
-		i++;
+	int a = 192, b = 168, c = 0, d = 100;
+	if (sscanf(ip, "%d.%d.%d.%d", &a, &b, &c, &d) == 4) {
+		oct[0] = (a < 0) ? 0 : (a > 255 ? 255 : a);
+		oct[1] = (b < 0) ? 0 : (b > 255 ? 255 : b);
+		oct[2] = (c < 0) ? 0 : (c > 255 ? 255 : c);
+		oct[3] = (d < 0) ? 0 : (d > 255 ? 255 : d);
 	}
-	dst[i] = 0;
-}
-
-static void utf16_to_ascii(const uint16_t *src, char *dst, size_t maxBytes)
-{
-	size_t i = 0;
-	while (src[i] && i + 1 < maxBytes) {
-		uint16_t ch = src[i];
-		dst[i] = (ch < 128) ? (char)ch : '?';
-		i++;
-	}
-	dst[i] = '\0';
 }
 
 static void load_config(void)
@@ -284,14 +277,25 @@ int main(void)
 	}
 
 	bool textReady = NT_SUCCESS(xsdk_text_open());
-	(void)xsdk_system_ui_open(); /* register XAM notification listener for Guide/Keyboard */
 
 	/* Query Xbox 360 own IP for display on menu */
 	char xboxIpStr[32] = "...";
 	struct in_addr myAddr;
 	if (xsdk_net_address(&myAddr) == 0) {
 		inet_ntop(AF_INET, &myAddr, xboxIpStr, sizeof xboxIpStr);
+		/* If no fx36.ini existed yet, default phone IP subnet to match Xbox subnet */
+		if (strcmp(g_phoneIp, "192.168.0.100") == 0) {
+			int xb[4] = { 192, 168, 0, 1 };
+			parse_ip_octets(xboxIpStr, xb);
+			snprintf(g_phoneIp, sizeof g_phoneIp, "%d.%d.%d.100", xb[0], xb[1], xb[2]);
+		}
 	}
+
+	int editOct[4] = { 192, 168, 0, 100 };
+	parse_ip_octets(g_phoneIp, editOct);
+	int selOct = 3; /* Start cursor on the last octet (most common to edit) */
+	bool savedFlash = false;
+	uint32_t savedTimer = 0;
 
 	/* Setup non-blocking UDP socket for 60 Hz gamepad input + rumble feedback */
 	int udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -311,44 +315,21 @@ int main(void)
 	HANDLE videoThread = 0;
 	xsdk_thread_create_on(&videoThread, 131072, video_thread_main, NULL, 2);
 
-	/* On-screen keyboard state */
-	bool kbdOpen = false;
-	XAM_OVERLAPPED kbdOv;
-	uint16_t kbdTitle[64], kbdDesc[128], kbdDefault[64], kbdResult[64];
 	uint16_t prevButtons = 0;
+	uint32_t holdTimer = 0;
 	uint32_t inputSeq = 0;
 	uint32_t animFrame = 0;
 
 	while (g_running) {
 		animFrame++;
-		bool uiOpen = xsdk_system_ui_open();
-
-		/* Check if on-screen keyboard finished */
-		if (kbdOpen) {
-			uint32_t kr = xsdk_xam_wait(&kbdOv, 0, NULL);
-			if (kr != ERROR_IO_INCOMPLETE) {
-				kbdOpen = false;
-				if (kr == ERROR_SUCCESS) {
-					char newIp[64];
-					utf16_to_ascii(kbdResult, newIp, sizeof newIp);
-					trim_line(newIp);
-					struct in_addr testAddr;
-					if (inet_pton(AF_INET, newIp, &testAddr) == 1) {
-						pthread_mutex_lock(&g_cfgLock);
-						strncpy(g_phoneIp, newIp, sizeof(g_phoneIp) - 1);
-						g_phoneIp[sizeof(g_phoneIp) - 1] = '\0';
-						g_ipGeneration++;
-						pthread_mutex_unlock(&g_cfgLock);
-						phoneInputAddr.sin_addr = testAddr;
-						save_config(newIp);
-					}
-				}
-			}
+		if (savedTimer > 0) {
+			savedTimer--;
+			if (savedTimer == 0) savedFlash = false;
 		}
 
 		/* 1. Read Controller 0 */
 		INPUT_STATE input = { 0 };
-		if (!uiOpen && XamInputGetState(0, 0, &input) == ERROR_SUCCESS) {
+		if (XamInputGetState(0, 0, &input) == ERROR_SUCCESS) {
 			uint16_t btns = input.gamepad.buttons;
 			uint16_t pressed = (uint16_t)(btns & ~prevButtons);
 			prevButtons = btns;
@@ -360,24 +341,48 @@ int main(void)
 				break;
 			}
 
-			/* On menu screen (not connected): [X] opens keyboard to edit Phone IP, [B] exits */
-			if (!g_connected && !kbdOpen) {
-				if (pressed & INPUT_GAMEPAD_X) {
-					ascii_to_utf16("Phone IP Address", kbdTitle, 64);
-					ascii_to_utf16("Enter your phone Wi-Fi IP (e.g. 192.168.0.105):", kbdDesc, 128);
-					pthread_mutex_lock(&g_cfgLock);
-					ascii_to_utf16(g_phoneIp, kbdDefault, 64);
-					pthread_mutex_unlock(&g_cfgLock);
-					memset(kbdResult, 0, sizeof kbdResult);
-					xsdk_xam_prepare(&kbdOv);
-					uint32_t r = xsdk_xam_keyboard(0, kbdTitle, kbdDesc, kbdDefault, kbdResult, 64, &kbdOv);
-					if (r == ERROR_IO_PENDING)
-						kbdOpen = true;
+			/* Built-in D-Pad IP editor when on menu screen */
+			if (!g_connected) {
+				if (pressed & INPUT_GAMEPAD_B) {
+					g_running = false;
+					break;
 				}
-			}
+				if (pressed & INPUT_GAMEPAD_DPAD_LEFT)  selOct = (selOct + 3) & 3;
+				if (pressed & INPUT_GAMEPAD_DPAD_RIGHT) selOct = (selOct + 1) & 3;
 
-			/* Send gamepad state to phone when connected */
-			if (g_connected && udpSock >= 0) {
+				bool stepUp   = (pressed & INPUT_GAMEPAD_DPAD_UP) != 0;
+				bool stepDown = (pressed & INPUT_GAMEPAD_DPAD_DOWN) != 0;
+				if (btns & (INPUT_GAMEPAD_DPAD_UP | INPUT_GAMEPAD_DPAD_DOWN)) {
+					holdTimer++;
+					if (holdTimer > 18 && (holdTimer % 3) == 0) {
+						if (btns & INPUT_GAMEPAD_DPAD_UP)   stepUp = true;
+						if (btns & INPUT_GAMEPAD_DPAD_DOWN) stepDown = true;
+					}
+				} else {
+					holdTimer = 0;
+				}
+
+				if (stepUp)   editOct[selOct] = (editOct[selOct] + 1) & 255;
+				if (stepDown) editOct[selOct] = (editOct[selOct] + 255) & 255;
+				if (pressed & INPUT_GAMEPAD_RIGHT_SHOULDER) editOct[selOct] = (editOct[selOct] + 10) & 255;
+				if (pressed & INPUT_GAMEPAD_LEFT_SHOULDER)  editOct[selOct] = (editOct[selOct] + 246) & 255;
+
+				if (pressed & INPUT_GAMEPAD_A) {
+					char newIp[64];
+					snprintf(newIp, sizeof newIp, "%d.%d.%d.%d",
+						editOct[0], editOct[1], editOct[2], editOct[3]);
+					pthread_mutex_lock(&g_cfgLock);
+					strncpy(g_phoneIp, newIp, sizeof(g_phoneIp) - 1);
+					g_phoneIp[sizeof(g_phoneIp) - 1] = '\0';
+					g_ipGeneration++;
+					pthread_mutex_unlock(&g_cfgLock);
+					inet_pton(AF_INET, newIp, &phoneInputAddr.sin_addr);
+					save_config(newIp);
+					savedFlash = true;
+					savedTimer = 120;
+				}
+			} else if (udpSock >= 0) {
+				/* Connected -> forward gamepad state to Factorio on phone */
 				FX36_InputPacket pkt;
 				pkt.magic        = htonl(FX36_MAGIC_INPUT);
 				pkt.seq          = htonl(++inputSeq);
@@ -403,7 +408,7 @@ int main(void)
 			}
 		}
 
-		/* 3. Present Latest Frame or Interactive Menu */
+		/* 3. Present Latest Frame or Built-In Menu */
 		uint32_t address = 0;
 		if (!NT_SUCCESS(xsdk_present_begin(&address, BEGIN_TIMEOUT_MS)))
 			break;
@@ -421,31 +426,34 @@ int main(void)
 			if (textReady) {
 				const char *dots[] = { ".", "..", "...", "...." };
 				const char *d = dots[(animFrame / 20) & 3];
-				char curIp[64];
-				pthread_mutex_lock(&g_cfgLock);
-				strncpy(curIp, g_phoneIp, sizeof(curIp) - 1);
-				curIp[sizeof(curIp) - 1] = '\0';
-				pthread_mutex_unlock(&g_cfgLock);
-
-				char info[384];
-				snprintf(info, sizeof info,
-					"Display  : %ux%u\n"
-					"Xbox IP  : %s\n"
-					"Phone IP : %s:%u\n"
-					"Status   : Connecting%s",
-					(unsigned)width, (unsigned)height,
-					xboxIpStr, curIp, (unsigned)g_videoPort, d);
 
 				uint32_t sc = (width >= 1100) ? 2 : 1;
 				uint32_t titleSc = (width >= 1100) ? 3 : 2;
 				int32_t mx = (int32_t)(width / 12);
 				int32_t lh = (int32_t)(XSDK_TEXT_CELL_HEIGHT * sc);
+				int32_t y0 = (int32_t)(height * 8 / 100);
 
-				xsdk_text_draw(mx, (int32_t)(height * 10 / 100), titleSc, 0xFFFF9922, "FACTORIO XBOX 360");
-				xsdk_text_draw(mx, (int32_t)(height * 24 / 100), sc, 0xFFFFFFFF, info);
-				xsdk_text_draw(mx, (int32_t)(height * 24 / 100) + lh * 5, sc, 0xFF66EE88, "[X] Change Phone IP");
-				xsdk_text_draw(mx, (int32_t)(height * 24 / 100) + lh * 7, sc, 0xFFCCCCCC, "[LB+RB+BACK+START] Exit");
-				xsdk_text_draw(mx, (int32_t)(height * 24 / 100) + lh * 9, sc, 0xFF888888, "Open Factorio on phone");
+				char editLine[96];
+				snprintf(editLine, sizeof editLine, "Phone IP: %s%d%s . %s%d%s . %s%d%s . %s%d%s",
+					selOct == 0 ? "[" : " ", editOct[0], selOct == 0 ? "]" : " ",
+					selOct == 1 ? "[" : " ", editOct[1], selOct == 1 ? "]" : " ",
+					selOct == 2 ? "[" : " ", editOct[2], selOct == 2 ? "]" : " ",
+					selOct == 3 ? "[" : " ", editOct[3], selOct == 3 ? "]" : " ");
+
+				char infoLine[192];
+				snprintf(infoLine, sizeof infoLine,
+					"Xbox IP : %s   (%ux%u)\n"
+					"Status  : %s%s",
+					xboxIpStr, (unsigned)width, (unsigned)height,
+					savedFlash ? "Saved! Connecting" : "Connecting", d);
+
+				xsdk_text_draw(mx, y0, titleSc, 0xFFFF9922, "FACTORIO XBOX 360");
+				xsdk_text_draw(mx, y0 + lh * 3, sc, 0xFFCCCCCC, infoLine);
+				xsdk_text_draw(mx, y0 + lh * 6, sc, 0xFF66EEFF, editLine);
+				xsdk_text_draw(mx, y0 + lh * 9, sc, 0xFFFFFFFF, "D-Pad L/R: Select   U/D: +/-1");
+				xsdk_text_draw(mx, y0 + lh * 10 + 4, sc, 0xFFFFFFFF, "LB / RB  : -10 / +10");
+				xsdk_text_draw(mx, y0 + lh * 12, sc, 0xFF66EE88, "[A] Save & Connect");
+				xsdk_text_draw(mx, y0 + lh * 13 + 4, sc, 0xFFFF7766, "[B] Exit to Aurora");
 			}
 			xsdk_gpu_resolve(address, width, height, 0xFF161310);
 		}
