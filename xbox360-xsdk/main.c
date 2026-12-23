@@ -1,10 +1,10 @@
 /*
  * FactorioXboxClient (xenosworks/xsdk -> native Aurora default.xex)
  * Runs directly on Xbox 360 Freeboot / RGH Dashboard (Aurora) with Wi-Fi & LAN!
- * No proprietary Microsoft XDK required.
  *
- * Config: game:\fx36.ini (next to default.xex)
- * Exit:   LB + RB + BACK + START (or Xbox Guide -> Home)
+ * Controls on menu screen:
+ *   [X]                     Open Xbox 360 on-screen keyboard to enter Phone IP (auto-saved to fx36.ini)
+ *   [LB + RB + BACK + START] Exit to Aurora (also works in-game, or use Xbox Guide -> Home)
  */
 
 #include <arpa/inet.h>
@@ -29,6 +29,7 @@
 #include "xsdk/text.h"
 #include "xsdk/texture.h"
 #include "xsdk/thread.h"
+#include "xsdk/xam.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -49,18 +50,18 @@ enum {
 	BUFFERS          = 2,
 	SWAP_INTERVAL    = 1,
 	BEGIN_TIMEOUT_MS = 5000,
-	MAX_WIDTH        = 1280,
-	MAX_HEIGHT       = 720,
 };
 
 /* ---- Config ---- */
-static char     g_phoneIp[64] = "192.168.1.100";
+static pthread_mutex_t g_cfgLock = PTHREAD_MUTEX_INITIALIZER;
+static char     g_phoneIp[64] = "192.168.0.100";
 static uint16_t g_videoPort   = FX36_VIDEO_PORT;
 static uint16_t g_inputPort   = FX36_INPUT_PORT;
+static volatile uint32_t g_ipGeneration = 1;
 
 /* ---- Shared State between Video Thread and Main Thread ---- */
 static pthread_mutex_t g_frameLock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t       *g_framePixels = NULL; /* 1280x720 BGRA bytes for xsdk_texture_upload */
+static uint32_t       *g_framePixels = NULL;
 static uint32_t        g_dispW = 1280;
 static uint32_t        g_dispH = 720;
 static volatile bool   g_hasFrame = false;
@@ -75,11 +76,35 @@ static void trim_line(char *s)
 	}
 }
 
+static void ascii_to_utf16(const char *src, uint16_t *dst, size_t maxChars)
+{
+	size_t i = 0;
+	while (src[i] && i + 1 < maxChars) {
+		dst[i] = (uint16_t)(unsigned char)src[i];
+		i++;
+	}
+	dst[i] = 0;
+}
+
+static void utf16_to_ascii(const uint16_t *src, char *dst, size_t maxBytes)
+{
+	size_t i = 0;
+	while (src[i] && i + 1 < maxBytes) {
+		uint16_t ch = src[i];
+		dst[i] = (ch < 128) ? (char)ch : '?';
+		i++;
+	}
+	dst[i] = '\0';
+}
+
 static void load_config(void)
 {
-	FILE *f = fopen("game:\\fx36.ini", "r");
+	const char *paths[] = { "game:\\fx36.ini", "game:\\..\\xbox360\\fx36.ini", NULL };
+	FILE *f = NULL;
+	for (int i = 0; paths[i] && !f; i++)
+		f = fopen(paths[i], "r");
 	if (!f) {
-		xsdk_log_write("fx36: game:\\fx36.ini not found, using default %s:%u", g_phoneIp, (unsigned)g_videoPort);
+		xsdk_log_write("fx36: fx36.ini not found, using default %s:%u", g_phoneIp, (unsigned)g_videoPort);
 		return;
 	}
 	char line[256];
@@ -100,11 +125,26 @@ static void load_config(void)
 	xsdk_log_write("fx36: loaded config -> %s:%u (udp %u)", g_phoneIp, (unsigned)g_videoPort, (unsigned)g_inputPort);
 }
 
-static bool recv_exact(int sock, void *buf, size_t len)
+static void save_config(const char *ip)
+{
+	FILE *f = fopen("game:\\fx36.ini", "w");
+	if (!f) {
+		xsdk_log_write("fx36: failed to save game:\\fx36.ini");
+		return;
+	}
+	fprintf(f, "# Factorio Xbox 360 Stream Config\n");
+	fprintf(f, "ip=%s\n", ip);
+	fprintf(f, "video_port=%u\n", (unsigned)g_videoPort);
+	fprintf(f, "input_port=%u\n", (unsigned)g_inputPort);
+	fclose(f);
+	xsdk_log_write("fx36: saved phone IP %s to game:\\fx36.ini", ip);
+}
+
+static bool recv_exact(int sock, void *buf, size_t len, uint32_t myGen)
 {
 	unsigned char *p = (unsigned char *)buf;
 	size_t total = 0;
-	while (total < len && g_running) {
+	while (total < len && g_running && g_ipGeneration == myGen) {
 		ssize_t r = recv(sock, p + total, len - total, 0);
 		if (r <= 0)
 			return false;
@@ -127,6 +167,14 @@ static uint32_t video_thread_main(void *ctx)
 	}
 
 	while (g_running) {
+		char targetIp[64];
+		uint32_t myGen;
+		pthread_mutex_lock(&g_cfgLock);
+		strncpy(targetIp, g_phoneIp, sizeof(targetIp) - 1);
+		targetIp[sizeof(targetIp) - 1] = '\0';
+		myGen = g_ipGeneration;
+		pthread_mutex_unlock(&g_cfgLock);
+
 		int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 		if (sock < 0) {
 			xsdk_thread_sleep(1000);
@@ -140,21 +188,26 @@ static uint32_t video_thread_main(void *ctx)
 		memset(&addr, 0, sizeof addr);
 		addr.sin_family = AF_INET;
 		addr.sin_port = htons(g_videoPort);
-		inet_pton(AF_INET, g_phoneIp, &addr.sin_addr);
+		if (inet_pton(AF_INET, targetIp, &addr.sin_addr) != 1) {
+			close(sock);
+			g_connected = false;
+			xsdk_thread_sleep(1000);
+			continue;
+		}
 
 		if (connect(sock, (struct sockaddr *)&addr, sizeof addr) != 0) {
 			close(sock);
 			g_connected = false;
-			xsdk_thread_sleep(1500);
+			xsdk_thread_sleep(1000);
 			continue;
 		}
 
 		g_connected = true;
-		xsdk_log_write("fx36: connected to %s:%u", g_phoneIp, (unsigned)g_videoPort);
+		xsdk_log_write("fx36: connected to %s:%u", targetIp, (unsigned)g_videoPort);
 
-		while (g_running) {
+		while (g_running && g_ipGeneration == myGen) {
 			FX36_VideoHeader hdr;
-			if (!recv_exact(sock, &hdr, sizeof hdr))
+			if (!recv_exact(sock, &hdr, sizeof hdr, myGen))
 				break;
 
 			uint32_t magic = ntohl(hdr.magic);
@@ -162,7 +215,7 @@ static uint32_t video_thread_main(void *ctx)
 			if (magic != FX36_MAGIC_VIDEO || size == 0 || size > FX36_MAX_FRAME_BYTES)
 				break;
 
-			if (!recv_exact(sock, jpegBuf, size))
+			if (!recv_exact(sock, jpegBuf, size, myGen))
 				break;
 
 			int w = 0, h = 0, comp = 0;
@@ -192,9 +245,10 @@ static uint32_t video_thread_main(void *ctx)
 		}
 
 		g_connected = false;
+		g_hasFrame = false;
 		close(sock);
 		xsdk_log_write("fx36: disconnected, retrying...");
-		xsdk_thread_sleep(500);
+		xsdk_thread_sleep(400);
 	}
 
 	free(jpegBuf);
@@ -230,6 +284,14 @@ int main(void)
 	}
 
 	bool textReady = NT_SUCCESS(xsdk_text_open());
+	(void)xsdk_system_ui_open(); /* register XAM notification listener for Guide/Keyboard */
+
+	/* Query Xbox 360 own IP for display on menu */
+	char xboxIpStr[32] = "...";
+	struct in_addr myAddr;
+	if (xsdk_net_address(&myAddr) == 0) {
+		inet_ntop(AF_INET, &myAddr, xboxIpStr, sizeof xboxIpStr);
+	}
 
 	/* Setup non-blocking UDP socket for 60 Hz gamepad input + rumble feedback */
 	int udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -249,31 +311,77 @@ int main(void)
 	HANDLE videoThread = 0;
 	xsdk_thread_create_on(&videoThread, 131072, video_thread_main, NULL, 2);
 
+	/* On-screen keyboard state */
+	bool kbdOpen = false;
+	XAM_OVERLAPPED kbdOv;
+	uint16_t kbdTitle[64], kbdDesc[128], kbdDefault[64], kbdResult[64];
+	uint16_t prevButtons = 0;
 	uint32_t inputSeq = 0;
-	char statusLine[192];
-	snprintf(statusLine, sizeof statusLine,
-		"Factorio Xbox 360 Stream (Aurora Wi-Fi/LAN)\n\n"
-		"Waiting for Pocket Foundry at %s:%u ...\n"
-		"Edit fx36.ini next to default.xex to change phone IP.\n\n"
-		"Exit to Aurora: LB + RB + BACK + START",
-		g_phoneIp, (unsigned)g_videoPort);
+	uint32_t animFrame = 0;
 
 	while (g_running) {
-		/* 1. Read Controller 0 & Send Input over UDP */
+		animFrame++;
+		bool uiOpen = xsdk_system_ui_open();
+
+		/* Check if on-screen keyboard finished */
+		if (kbdOpen) {
+			uint32_t kr = xsdk_xam_wait(&kbdOv, 0, NULL);
+			if (kr != ERROR_IO_INCOMPLETE) {
+				kbdOpen = false;
+				if (kr == ERROR_SUCCESS) {
+					char newIp[64];
+					utf16_to_ascii(kbdResult, newIp, sizeof newIp);
+					trim_line(newIp);
+					struct in_addr testAddr;
+					if (inet_pton(AF_INET, newIp, &testAddr) == 1) {
+						pthread_mutex_lock(&g_cfgLock);
+						strncpy(g_phoneIp, newIp, sizeof(g_phoneIp) - 1);
+						g_phoneIp[sizeof(g_phoneIp) - 1] = '\0';
+						g_ipGeneration++;
+						pthread_mutex_unlock(&g_cfgLock);
+						phoneInputAddr.sin_addr = testAddr;
+						save_config(newIp);
+					}
+				}
+			}
+		}
+
+		/* 1. Read Controller 0 */
 		INPUT_STATE input = { 0 };
-		if (XamInputGetState(0, 0, &input) == ERROR_SUCCESS) {
+		if (!uiOpen && XamInputGetState(0, 0, &input) == ERROR_SUCCESS) {
+			uint16_t btns = input.gamepad.buttons;
+			uint16_t pressed = (uint16_t)(btns & ~prevButtons);
+			prevButtons = btns;
+
 			const uint16_t exitMask = INPUT_GAMEPAD_LEFT_SHOULDER | INPUT_GAMEPAD_RIGHT_SHOULDER |
 			                          INPUT_GAMEPAD_BACK | INPUT_GAMEPAD_START;
-			if ((input.gamepad.buttons & exitMask) == exitMask) {
+			if ((btns & exitMask) == exitMask) {
 				g_running = false;
 				break;
 			}
 
-			if (udpSock >= 0) {
+			/* On menu screen (not connected): [X] opens keyboard to edit Phone IP, [B] exits */
+			if (!g_connected && !kbdOpen) {
+				if (pressed & INPUT_GAMEPAD_X) {
+					ascii_to_utf16("Phone IP Address", kbdTitle, 64);
+					ascii_to_utf16("Enter your phone Wi-Fi IP (e.g. 192.168.0.105):", kbdDesc, 128);
+					pthread_mutex_lock(&g_cfgLock);
+					ascii_to_utf16(g_phoneIp, kbdDefault, 64);
+					pthread_mutex_unlock(&g_cfgLock);
+					memset(kbdResult, 0, sizeof kbdResult);
+					xsdk_xam_prepare(&kbdOv);
+					uint32_t r = xsdk_xam_keyboard(0, kbdTitle, kbdDesc, kbdDefault, kbdResult, 64, &kbdOv);
+					if (r == ERROR_IO_PENDING)
+						kbdOpen = true;
+				}
+			}
+
+			/* Send gamepad state to phone when connected */
+			if (g_connected && udpSock >= 0) {
 				FX36_InputPacket pkt;
 				pkt.magic        = htonl(FX36_MAGIC_INPUT);
 				pkt.seq          = htonl(++inputSeq);
-				pkt.buttons      = htons(input.gamepad.buttons);
+				pkt.buttons      = htons(btns);
 				pkt.leftTrigger  = input.gamepad.left_trigger;
 				pkt.rightTrigger = input.gamepad.right_trigger;
 				pkt.thumbLX      = (int16_t)htons((uint16_t)input.gamepad.thumb_lx);
@@ -295,7 +403,7 @@ int main(void)
 			}
 		}
 
-		/* 3. Present Latest Frame or Status Screen */
+		/* 3. Present Latest Frame or Interactive Menu */
 		uint32_t address = 0;
 		if (!NT_SUCCESS(xsdk_present_begin(&address, BEGIN_TIMEOUT_MS)))
 			break;
@@ -310,9 +418,30 @@ int main(void)
 			}
 		} else {
 			xsdk_gpu_set_target(width, height);
-			if (textReady)
-				xsdk_text_draw(80, 220, 2, 0xFFFFB84D, statusLine);
-			xsdk_gpu_resolve(address, width, height, 0xFF1A1410);
+			if (textReady) {
+				const char *dots[] = { ".", "..", "...", "...." };
+				const char *d = dots[(animFrame / 20) & 3];
+				char curIp[64];
+				pthread_mutex_lock(&g_cfgLock);
+				strncpy(curIp, g_phoneIp, sizeof(curIp) - 1);
+				curIp[sizeof(curIp) - 1] = '\0';
+				pthread_mutex_unlock(&g_cfgLock);
+
+				char info[384];
+				snprintf(info, sizeof info,
+					"Xbox 360 IP : %s\n"
+					"Phone IP    : %s:%u\n"
+					"Status      : Connecting to Pocket Foundry%s",
+					xboxIpStr, curIp, (unsigned)g_videoPort, d);
+
+				xsdk_text_draw(80, 90, 3, 0xFFFF9922, "FACTORIO XBOX 360 STREAM");
+				xsdk_text_draw(80, 175, 2, 0xFFCCCCCC, "--------------------------------------------------");
+				xsdk_text_draw(80, 230, 2, 0xFFFFFFFF, info);
+				xsdk_text_draw(80, 410, 2, 0xFF66EE88, "[X]  Change Phone IP (On-Screen Keyboard)");
+				xsdk_text_draw(80, 465, 2, 0xFFAAAAAA, "[LB + RB + BACK + START]  Exit to Aurora");
+				xsdk_text_draw(80, 560, 2, 0xFF888888, "Launch Factorio in Pocket Foundry on your phone.");
+			}
+			xsdk_gpu_resolve(address, width, height, 0xFF161310);
 		}
 
 		xsdk_present_end();
