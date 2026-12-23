@@ -324,49 +324,93 @@ static uint32_t video_thread_main(void *ctx)
 		g_connected = true;
 
 		while (g_running && g_ipGeneration == myGen) {
-			FX36_StripVideoHeader hdr;
-			if (!recv_exact(sock, &hdr, sizeof hdr, myGen))
+			uint32_t rawMagic = 0;
+			if (!recv_exact(sock, &rawMagic, 4, myGen))
 				break;
 
-			uint32_t magic = ntohl(hdr.magic);
-			if (magic != FX36_MAGIC_VIDEO3)
-				break;
-
-			bool sizesOk = true;
-			for (int s = 0; s < FX36_VIDEO_STRIPS; s++) {
-				g_stripLen[s] = ntohl(hdr.stripSize[s]);
-				if (g_stripLen[s] == 0 || g_stripLen[s] > MAX_STRIP_BYTES) {
-					sizesOk = false;
+			uint32_t magic = ntohl(rawMagic);
+			if (magic == FX36_MAGIC_VIDEO3) {
+				/* 3-strip 720p parallel frame (16 remaining header bytes: w, h, s0, s1, s2) */
+				unsigned char rest[16];
+				if (!recv_exact(sock, rest, sizeof rest, myGen))
 					break;
+				bool sizesOk = true;
+				for (int s = 0; s < FX36_VIDEO_STRIPS; s++) {
+					uint32_t szNet = 0;
+					memcpy(&szNet, rest + 4 + s * 4, 4);
+					g_stripLen[s] = ntohl(szNet);
+					if (g_stripLen[s] == 0 || g_stripLen[s] > MAX_STRIP_BYTES) {
+						sizesOk = false;
+						break;
+					}
 				}
-			}
-			if (!sizesOk)
-				break;
-
-			bool rxOk = true;
-			for (int s = 0; s < FX36_VIDEO_STRIPS; s++) {
-				if (!recv_exact(sock, g_stripJpeg[s], g_stripLen[s], myGen)) {
-					rxOk = false;
+				if (!sizesOk)
 					break;
+
+				bool rxOk = true;
+				for (int s = 0; s < FX36_VIDEO_STRIPS; s++) {
+					if (!recv_exact(sock, g_stripJpeg[s], g_stripLen[s], myGen)) {
+						rxOk = false;
+						break;
+					}
 				}
-			}
-			if (!rxOk)
+				if (!rxOk)
+					break;
+
+				/* Dispatch Strips 1 & 2 to Core 1 & Core 2, decode Strip 0 here on Core 0! */
+				pthread_mutex_lock(&g_stripLock);
+				g_jobTargetBuf = g_frameBuf[backIdx];
+				g_workersDone = 0;
+				g_jobGen++;
+				pthread_cond_broadcast(&g_stripStartCond);
+				pthread_mutex_unlock(&g_stripLock);
+
+				decode_strip_into(0, g_stripJpeg[0], g_stripLen[0], g_frameBuf[backIdx]);
+
+				pthread_mutex_lock(&g_stripLock);
+				while (g_running && g_workersDone < FX36_VIDEO_STRIPS - 1)
+					pthread_cond_wait(&g_stripDoneCond, &g_stripLock);
+				pthread_mutex_unlock(&g_stripLock);
+			} else if (magic == FX36_MAGIC_VIDEO) {
+				/* Backwards-compatible single-JPEG frame (8 remaining header bytes: w, h, size) */
+				unsigned char rest[8];
+				if (!recv_exact(sock, rest, sizeof rest, myGen))
+					break;
+				uint32_t szNet = 0;
+				memcpy(&szNet, rest + 4, 4);
+				uint32_t sz = ntohl(szNet);
+				if (sz == 0 || sz > MAX_STRIP_BYTES)
+					break;
+				if (!recv_exact(sock, g_stripJpeg[0], sz, myGen))
+					break;
+
+				/* Decode full single frame into g_frameBuf[backIdx] */
+				int w = 0, h = 0, comp = 0;
+				unsigned char *rgb = stbi_load_from_memory(g_stripJpeg[0], (int)sz, &w, &h, &comp, 3);
+				if (rgb && w > 0 && h > 0) {
+					const uint32_t dw = g_dispW;
+					const uint32_t dh = g_dispH;
+					const uint32_t maxW = (dw <= 1280) ? dw : 1280;
+					int sxLut[1280];
+					for (uint32_t x = 0; x < maxW; x++)
+						sxLut[x] = (int)((x * (uint32_t)w) / dw) * 3;
+					uint32_t *dstBuf = g_frameBuf[backIdx];
+					const uint32_t srcStride = (uint32_t)w * 3;
+					for (uint32_t y = 0; y < dh; y++) {
+						const unsigned char *srcRow = rgb + ((y * (uint32_t)h) / dh) * srcStride;
+						uint32_t *d = dstBuf + y * dw;
+						for (uint32_t x = 0; x < maxW; x++) {
+							const unsigned char *p = srcRow + sxLut[x];
+							d[x] = ((uint32_t)p[2] << 24) | ((uint32_t)p[1] << 16) |
+							       ((uint32_t)p[0] << 8) | 0xFFU;
+						}
+					}
+					stbi_image_free(rgb);
+				}
+			} else {
+				xsdk_log_write("fx36: unexpected magic 0x%08X", (unsigned)magic);
 				break;
-
-			/* Dispatch Strips 1 & 2 to Core 1 & Core 2, decode Strip 0 here on Core 0! */
-			pthread_mutex_lock(&g_stripLock);
-			g_jobTargetBuf = g_frameBuf[backIdx];
-			g_workersDone = 0;
-			g_jobGen++;
-			pthread_cond_broadcast(&g_stripStartCond);
-			pthread_mutex_unlock(&g_stripLock);
-
-			decode_strip_into(0, g_stripJpeg[0], g_stripLen[0], g_frameBuf[backIdx]);
-
-			pthread_mutex_lock(&g_stripLock);
-			while (g_running && g_workersDone < FX36_VIDEO_STRIPS - 1)
-				pthread_cond_wait(&g_stripDoneCond, &g_stripLock);
-			pthread_mutex_unlock(&g_stripLock);
+			}
 
 			/* Zero-memcpy pointer swap! */
 			pthread_mutex_lock(&g_frameLock);
