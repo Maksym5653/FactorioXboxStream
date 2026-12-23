@@ -140,7 +140,7 @@ static uint32_t video_thread_main(void *ctx)
 		memset(&addr, 0, sizeof addr);
 		addr.sin_family = AF_INET;
 		addr.sin_port = htons(g_videoPort);
-		addr.sin_addr.s_addr = inet_addr(g_phoneIp);
+		inet_pton(AF_INET, g_phoneIp, &addr.sin_addr);
 
 		if (connect(sock, (struct sockaddr *)&addr, sizeof addr) != 0) {
 			close(sock);
@@ -243,10 +243,10 @@ int main(void)
 	memset(&phoneInputAddr, 0, sizeof phoneInputAddr);
 	phoneInputAddr.sin_family = AF_INET;
 	phoneInputAddr.sin_port = htons(g_inputPort);
-	phoneInputAddr.sin_addr.s_addr = inet_addr(g_phoneIp);
+	inet_pton(AF_INET, g_phoneIp, &phoneInputAddr.sin_addr);
 
 	/* Launch TCP video + JPEG decode thread on hardware thread 2 */
-	HANDLE videoThread = NULL;
+	HANDLE videoThread = 0;
 	xsdk_thread_create_on(&videoThread, 131072, video_thread_main, NULL, 2);
 
 	uint32_t inputSeq = 0;

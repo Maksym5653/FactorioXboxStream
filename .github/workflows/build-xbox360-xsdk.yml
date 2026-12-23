@@ -26,9 +26,9 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/xenosworks/xsdk.git xsdk
 
-      - name: Cache powerpc-xsdk-elf GCC 15 toolchain
+      - name: Restore powerpc-xsdk-elf GCC 15 toolchain cache
         id: cache-toolchain
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/xsdk-gcc
           key: xsdk-gcc-v1-${{ hashFiles('xsdk/tools/toolchain/**') }}
@@ -38,6 +38,13 @@ jobs:
         run: |
           bash xsdk/tools/toolchain/build.sh
           rm -rf ~/xsdk-gcc-work
+
+      - name: Save powerpc-xsdk-elf GCC 15 toolchain cache
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/xsdk-gcc
+          key: xsdk-gcc-v1-${{ hashFiles('xsdk/tools/toolchain/**') }}
 
       - name: Build libxsdk.a
         run: |
