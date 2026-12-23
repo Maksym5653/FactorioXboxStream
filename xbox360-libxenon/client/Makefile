@@ -7,15 +7,19 @@ endif
 
 include $(DEVKITXENON)/rules
 
+DEPSDIR  := .
+LD       := $(CC)
 TARGET   := xenon
 OBJS     := main.o
-CFLAGS   += -O2 -Wall -I../../protocol
+CFLAGS   += $(MACHDEP) -O2 -Wall -I$(LIBXENON_INC) -I../../protocol
+LIBPATHS := -L$(LIBXENON_LIB) -L$(DEVKITXENON)/xenon/lib/32
+LDFLAGS  := $(MACHDEP)
 LIBS     := -lxenon -lm
 
-all: $(TARGET).elf
+all: $(TARGET).elf32
+	cp $(TARGET).elf32 $(TARGET).elf
 
 $(TARGET).elf: $(OBJS)
-	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
 
 clean:
-	rm -f $(OBJS) $(TARGET).elf
+	rm -f $(OBJS) *.d $(TARGET).elf $(TARGET).elf32
