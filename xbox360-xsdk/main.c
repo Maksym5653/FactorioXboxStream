@@ -161,13 +161,20 @@ static void decode_strip_into(int stripIdx, const unsigned char *jpeg, uint32_t 
 
 	const uint32_t dw = g_dispW;
 	const uint32_t dh = g_dispH;
-	const uint32_t yStart = (dh * (uint32_t)stripIdx) / FX36_VIDEO_STRIPS;
-	const uint32_t yEnd   = (dh * (uint32_t)(stripIdx + 1)) / FX36_VIDEO_STRIPS;
+	/* If Xbox is in 4:3 kernel mode (640x480), letterbox 16:9 cleanly into 640x360 so picture isn't squashed! */
+	uint32_t activeH = dh;
+	uint32_t yOffset = 0;
+	if (dw * 3 == dh * 4) {
+		activeH = (dw * 9) / 16;
+		yOffset = (dh - activeH) / 2;
+	}
+	const uint32_t yStart = yOffset + (activeH * (uint32_t)stripIdx) / FX36_VIDEO_STRIPS;
+	const uint32_t yEnd   = yOffset + (activeH * (uint32_t)(stripIdx + 1)) / FX36_VIDEO_STRIPS;
 	const uint32_t dstH   = yEnd - yStart;
 	const uint32_t srcStride = (uint32_t)w * 3;
 
 	if ((uint32_t)w == dw && (uint32_t)h == dstH) {
-		/* Ultra-fast 1:1 720p path (zero scaling, zero division!) */
+		/* Ultra-fast 1:1 path */
 		const unsigned char *s = rgb;
 		uint32_t *d = dstBuf + yStart * dw;
 		const uint32_t count = dw * dstH;
@@ -177,19 +184,35 @@ static void decode_strip_into(int stripIdx, const unsigned char *jpeg, uint32_t 
 			s += 3;
 		}
 	} else {
-		/* Scaled path (e.g. when Xbox is in 640x480 kernel mode on 1080i) */
-		int sxLut[1280];
+		/* Smooth 2-tap horizontally filtered scaling (far crisper text than nearest-neighbor!) */
+		uint32_t sx0Lut[1280];
+		uint32_t sx1Lut[1280];
+		uint32_t fracLut[1280];
 		const uint32_t maxW = (dw <= 1280) ? dw : 1280;
-		for (uint32_t x = 0; x < maxW; x++)
-			sxLut[x] = (int)((x * (uint32_t)w) / dw) * 3;
+		const uint32_t stepX = ((uint32_t)(w - 1) << 16) / (maxW > 1 ? (maxW - 1) : 1);
+		uint32_t accX = 0;
+		for (uint32_t x = 0; x < maxW; x++) {
+			uint32_t ix = accX >> 16;
+			uint32_t fx = (accX >> 8) & 0xFF;
+			uint32_t ix1 = (ix + 1 < (uint32_t)w) ? (ix + 1) : ix;
+			sx0Lut[x] = ix * 3;
+			sx1Lut[x] = ix1 * 3;
+			fracLut[x] = fx;
+			accX += stepX;
+		}
 
 		for (uint32_t dy = 0; dy < dstH; dy++) {
 			const unsigned char *srcRow = rgb + ((dy * (uint32_t)h) / dstH) * srcStride;
 			uint32_t *d = dstBuf + (yStart + dy) * dw;
 			for (uint32_t x = 0; x < maxW; x++) {
-				const unsigned char *p = srcRow + sxLut[x];
-				d[x] = ((uint32_t)p[2] << 24) | ((uint32_t)p[1] << 16) |
-				       ((uint32_t)p[0] << 8) | 0xFFU;
+				const unsigned char *p0 = srcRow + sx0Lut[x];
+				const unsigned char *p1 = srcRow + sx1Lut[x];
+				uint32_t f = fracLut[x];
+				uint32_t inv = 256 - f;
+				uint32_t r = (p0[0] * inv + p1[0] * f) >> 8;
+				uint32_t g = (p0[1] * inv + p1[1] * f) >> 8;
+				uint32_t b = (p0[2] * inv + p1[2] * f) >> 8;
+				d[x] = (b << 24) | (g << 16) | (r << 8) | 0xFFU;
 			}
 		}
 	}
